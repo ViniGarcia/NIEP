@@ -43,5 +43,5 @@ Werkzeug==3.0.6
 
 # Packaging tools are pinned too when the setup script bootstraps a new venv.
 pip==24.3.1
-setuptools==75.6.0
+setuptools==84.1.0
 wheel==0.45.1
