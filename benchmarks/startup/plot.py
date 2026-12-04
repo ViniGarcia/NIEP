@@ -124,7 +124,10 @@ def aggregate(startup, usage, run_ids, runtime=(), host_memory=(), disk_usage=()
             continue
         result = dict(run_id=key[0], scenario_id=key[1], kind=kind, count=count,
                       startup_seconds=max(number(row, 'ready_ms') for row in rows) / 1000,
-                      memory_mib=None, cpu_percent=None, topoup_seconds=None,
+                      memory_mib=None, cpu_percent=None, cpu_per_instance_percent=None,
+                      cpu_per_instance_after_first_percent=None,
+                      topoup_seconds=None,
+                      topodown_seconds=None,
                       host_memory_delta_mib=host_memory_delta(host_groups[key], first),
                       disk_mib=disk_total(disk_groups[key], first, instances),
                       disk_total_mib=disk_with_images(disk_groups[key], first, instances),
@@ -134,6 +137,12 @@ def aggregate(startup, usage, run_ids, runtime=(), host_memory=(), disk_usage=()
             raise ValueError(f'Inconsistent topoup_ms in scenario {key}')
         if topoup_values:
             result['topoup_seconds'] = topoup_values.pop() / 1000
+        topodown_values = {number(row, 'topodown_ms') for row in rows
+                           if row.get('topodown_ms') not in ('', None)}
+        if len(topodown_values) > 1:
+            raise ValueError(f'Inconsistent topodown_ms in scenario {key}')
+        if topodown_values:
+            result['topodown_seconds'] = topodown_values.pop() / 1000
         timings = runtime_groups[key]
         if (len(timings) == count and {r['instance'] for r in timings} == instances
                 and all(r['status'] == 'ready' and r['kind'] == kind and r['count'] == first['count']
@@ -142,8 +151,9 @@ def aggregate(startup, usage, run_ids, runtime=(), host_memory=(), disk_usage=()
                                   ('runtime_ready_ms', 'runtime_http_ready_ms')):
                 if all(r.get(field) not in ('', None) for r in timings):
                     result[metric] = statistics.fmean(number(r, field) for r in timings)
-        memory_totals, cpu_totals = [], []
-        for samples in polls[key].values():
+        memory_totals, cpu_totals, cpu_totals_after_first = [], [], []
+        first_sample_index = min(polls[key], key=lambda index: float(index)) if polls[key] else None
+        for sample_index, samples in polls[key].items():
             if (len(samples) != count or {r['instance'] for r in samples} != instances
                     or any(r['status'] != 'sampled' or r['kind'] != kind
                            or r['count'] != first['count'] or r['repeat'] != first['repeat']
@@ -152,11 +162,18 @@ def aggregate(startup, usage, run_ids, runtime=(), host_memory=(), disk_usage=()
             if all(r['memory_bytes'] != '' for r in samples):
                 memory_totals.append(sum(number(r, 'memory_bytes') for r in samples))
             if all(r['cpu_percent'] != '' for r in samples):
-                cpu_totals.append(sum(number(r, 'cpu_percent') for r in samples))
+                total = sum(number(r, 'cpu_percent') for r in samples)
+                cpu_totals.append(total)
+                if sample_index != first_sample_index:
+                    cpu_totals_after_first.append(total)
         if memory_totals:
             result['memory_mib'] = statistics.fmean(memory_totals) / 1048576
         if cpu_totals:
             result['cpu_percent'] = statistics.fmean(cpu_totals)
+            result['cpu_per_instance_percent'] = result['cpu_percent'] / count
+        if cpu_totals_after_first:
+            result['cpu_per_instance_after_first_percent'] = (
+                statistics.fmean(cpu_totals_after_first) / count)
         results.append(result)
     return results, skipped
 
@@ -199,8 +216,14 @@ def render(scenarios, output, selection, language='en'):
     xlabel = 'Número de instâncias' if portuguese else 'Number of instances'
     curve_labels = {
         'topoup_seconds': ('Duração do topoup por cenário', 'Duração do comando topoup (s)'),
+        'topodown_seconds': ('Duração do topodown por cenário', 'Duração do comando topodown (s)'),
         'startup_seconds': ('Tempo de inicialização da topologia', 'Tempo até todas as instâncias responderem HTTP (s)'),
         'cpu_percent': ('Uso médio de CPU do cenário', 'Uso agregado de CPU (%) — 100% por núcleo'),
+        'cpu_per_instance_percent': ('Uso de CPU por instância conforme o tamanho do cenário',
+                                     'Uso médio de CPU por instância (%) — 100% por núcleo'),
+        'cpu_per_instance_after_first_percent': (
+            'Uso de CPU por instância sem a primeira amostra',
+            'Uso médio de CPU por instância (%) — 100% por núcleo'),
         'memory_mib': ('Uso médio de memória do cenário', 'Uso agregado de memória (MiB)'),
         'host_memory_delta_mib': ('Variação estimada de memória usada do host', 'Delta de memória usada do host (MiB)'),
         'disk_mib': ('Uso de disco privado ao final do cenário', 'Disco privado agregado (MiB)'),
@@ -230,8 +253,14 @@ def render(scenarios, output, selection, language='en'):
 
     for metric, name, title, ylabel in (
         ('topoup_seconds', 'topoup_time', 'topoup duration per scenario', 'topoup command duration (s)'),
+        ('topodown_seconds', 'topodown_time', 'topodown duration per scenario', 'topodown command duration (s)'),
         ('startup_seconds', 'startup_time', 'Topology startup time', 'Time until all instances respond to HTTP (s)'),
         ('cpu_percent', 'cpu_mean', 'Mean scenario CPU usage', 'Aggregate CPU usage (%) — 100% per core'),
+        ('cpu_per_instance_percent', 'cpu_per_instance_vs_count',
+         'CPU usage per instance by scenario size', 'Mean CPU usage per instance (%) — 100% per core'),
+        ('cpu_per_instance_after_first_percent', 'cpu_per_instance_vs_count_after_first',
+         'CPU usage per instance by scenario size, excluding first sample',
+         'Mean CPU usage per instance (%) — 100% per core'),
         ('memory_mib', 'memory_mean', 'Mean scenario memory usage', 'Aggregate memory usage (MiB)'),
         ('host_memory_delta_mib', 'host_memory_delta', 'Estimated host used-memory change', 'Host used-memory delta (MiB)'),
         ('disk_mib', 'disk_usage_private', 'Private disk usage at scenario end', 'Aggregate private disk usage (MiB)'),
